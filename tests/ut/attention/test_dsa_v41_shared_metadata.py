@@ -488,11 +488,11 @@ class TestNonA5PackedCacheSlotMapping:
         return _FakeNpuTensor()
 
     @pytest.mark.parametrize(("cache_kind", "ratio"), [("swa", 1), ("long_kv", 2)])
-    def test_non_a5_npu_dispatches_single_launch_without_batching(self, monkeypatch, cache_kind, ratio):
-        calls = []
+    def test_non_a5_npu_queues_batched_slot_mapping_for_causal_decode(self, monkeypatch, cache_kind, ratio):
+        single_calls = []
 
         def fake_launch(*args, coordinates_output, flat_output):
-            calls.append(args)
+            single_calls.append(args)
             coordinates_output.fill_(7)
             flat_output.fill_(11)
             return coordinates_output, flat_output
@@ -517,11 +517,22 @@ class TestNonA5PackedCacheSlotMapping:
         )
         queued: list[Any] = []
         builder._build_cache_slots(common, req, packed_slot_groups=queued)
-        assert len(calls) == 1
-        assert calls[0][-1] == ratio
-        assert not queued
-        assert torch.all(req.slot_mapping == 7)
-        assert torch.all(req.flat_slot_mapping == 11)
+        assert not single_calls
+        assert len(queued) == 1
+        assert queued[0][0] is builder
+        assert queued[0][1].compress_ratio == ratio
+
+        # Prefill steps still execute single-launch immediately instead of queueing.
+        builder_prefill = self._make_builder(uses_a5=False, device_backend=None)
+        req_prefill = SimpleNamespace(
+            **{**req.__dict__, "num_prefills": 1, "slot_mapping": None, "flat_slot_mapping": None}
+        )
+        queued_prefill: list[Any] = []
+        builder_prefill._build_cache_slots(common, req_prefill, packed_slot_groups=queued_prefill)
+        assert not queued_prefill
+        assert len(single_calls) == 1
+        assert torch.all(req_prefill.slot_mapping == 7)
+        assert torch.all(req_prefill.flat_slot_mapping == 11)
 
     def test_non_a5_respects_custom_device_backend(self, monkeypatch):
         default_called = False

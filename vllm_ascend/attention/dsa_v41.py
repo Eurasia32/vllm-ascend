@@ -1422,12 +1422,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         req.storage_block_size,
                         effective_ratio,
                     )
-                    if (
-                        self._uses_a5_packed_cache
-                        and packed_slot_groups is not None
-                        and req.causal
-                        and req.num_prefills == 0
-                    ):
+                    if packed_slot_groups is not None and req.causal and req.num_prefills == 0:
                         if launch is build_packed_cache_slot_mapping:
                             packed_slot_groups.append(
                                 (

@@ -13,7 +13,10 @@ from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
 )
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 
 
 def _strided(values: torch.Tensor) -> torch.Tensor:
@@ -271,3 +274,51 @@ def test_packed_cache_slots_respect_replaced_device_backend():
     assert not queued
     assert torch.all(request.slot_mapping.cpu() == 11)
     assert torch.all(request.flat_slot_mapping.cpu() == 14)
+
+
+def test_non_a5_builders_queue_and_flush_packed_cache_slots():
+    from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DecodeReplayPrefixViews
+
+    tokens = 32
+    positions = torch.arange(tokens, dtype=torch.int64, device="npu")
+    ends = torch.tensor([0, 8, 16, 24, 32], dtype=torch.int32, device="npu")
+    queued: list[packed_cache_slot_mapping.PackedSlotGroup] = []
+    requests = []
+    expected = []
+
+    for cache_kind, ratio in (("swa", 1), ("swa", 1), ("long_kv", 2), ("index_k", 2)):
+        slots = torch.randint(0, 1024, (tokens,), dtype=torch.int64, device="npu")
+        slots[24:] = -1
+        builder = object.__new__(AscendDSAV41MetadataBuilder)
+        builder._uses_a5_packed_cache = False
+        builder._device_backend = None
+        builder._slot_mapping_2d = torch.full((tokens, 2), -77, dtype=torch.int32, device="npu")
+        builder._flat_slot_mapping = torch.full((tokens,), -77, dtype=torch.int64, device="npu")
+        builder._packed_slot_replay_views = DecodeReplayPrefixViews()
+        builder.common_v41_metadata = {}
+        req = SimpleNamespace(
+            cache_kind=cache_kind,
+            causal=True,
+            num_prefills=0,
+            num_actual_reqs=3,
+            num_input_tokens=tokens,
+            num_actual_tokens=24,
+            is_compressor_state=False,
+            compress_ratio=ratio,
+            storage_block_size=128,
+            positions=positions,
+            slot_mapping=None,
+            flat_slot_mapping=None,
+        )
+        builder._build_cache_slots(
+            SimpleNamespace(slot_mapping=slots, query_start_loc=ends), req, packed_slot_groups=queued
+        )
+        requests.append(req)
+        expected.append(_expected(slots.cpu(), positions.cpu(), 24, 128, ratio, False))
+
+    assert len(queued) == 4
+    flush_packed_cache_slot_mappings(queued)
+    assert not queued
+    for req, (gold_coords, gold_flat) in zip(requests, expected):
+        assert torch.equal(req.slot_mapping.cpu(), gold_coords)
+        assert torch.equal(req.flat_slot_mapping.cpu(), gold_flat)
