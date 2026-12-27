@@ -189,6 +189,10 @@ def build_c2_ring_metadata(
         raise ValueError("cos_output has an invalid shape")
     if sin_output.shape != cos_output.shape:
         raise ValueError("sin_output must match cos_output")
+    if query_start_loc.shape[0] <= max(num_reqs, num_actual_reqs):
+        raise ValueError("query_start_loc must have length > max(num_reqs, num_actual_reqs)")
+    if num_reqs > 0 and (block_table.shape[0] < num_reqs or block_table.shape[1] <= 0):
+        raise ValueError("block_table must have shape [>=num_reqs, >0] when num_reqs > 0")
     if not num_reqs and not num_tokens:
         return
 

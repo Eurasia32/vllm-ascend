@@ -462,3 +462,142 @@ class TestSharedPCPMetadata:
         for scenario in ("prefill", "decode", "dummy", "empty"):
             _build_planes(owners, _batch(2, 0, scenario))
         forbidden.assert_not_called()
+
+
+class TestNonA5C2RingMetadata:
+    @staticmethod
+    def _make_builder(uses_a5: bool = False):
+        builder = object.__new__(dsa_v41.AscendDSAV41StateMetadataBuilder)
+        builder._uses_a5_packed_cache = uses_a5
+        builder._supports_device_ops = True
+        builder._build_compressor_metadata = True
+        builder._device_metadata_in_graph = False
+        builder._c2_full_source_rope = (
+            torch.zeros(32, 1, 1, 16, dtype=torch.bfloat16),
+            torch.zeros(32, 1, 1, 16, dtype=torch.bfloat16),
+        )
+        builder._c2_ring_metadata = torch.zeros(5 * 8, dtype=torch.int32)
+        builder._c2_ring_replay_views = dsa_v41.DecodeReplayPrefixViews()
+        builder._c2_complete_mask = torch.zeros(32, dtype=torch.bool)
+        builder._c2_source_positions = torch.zeros(32, dtype=torch.int64)
+        builder._c2_source_cos = torch.zeros(32, 1, 1, 16, dtype=torch.bfloat16)
+        builder._c2_source_sin = torch.zeros(32, 1, 1, 16, dtype=torch.bfloat16)
+        builder._c2_token_replay_views = dsa_v41.DecodeReplayPrefixViews()
+        builder._publish_task = lambda common_meta, key, marker, stage, fn: fn()
+        builder.common_v41_metadata = {}
+        return builder
+
+    @pytest.mark.parametrize(
+        ("qsl_len", "bt_shape", "num_reqs", "num_actual_reqs", "match"),
+        [
+            (2, (2, 4), 2, 1, "query_start_loc"),
+            (3, (1, 4), 2, 1, "block_table"),
+            (3, (2, 0), 2, 1, "block_table"),
+        ],
+    )
+    def test_build_c2_ring_metadata_validates_input_shapes(self, qsl_len, bt_shape, num_reqs, num_actual_reqs, match):
+        from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+
+        with pytest.raises(ValueError, match=match):
+            build_c2_ring_metadata(
+                torch.zeros(qsl_len, dtype=torch.int32),
+                torch.zeros(num_reqs, dtype=torch.int32),
+                torch.zeros(4, dtype=torch.int64),
+                torch.zeros(bt_shape, dtype=torch.int32),
+                torch.zeros(16, 1, 1, 8, dtype=torch.bfloat16),
+                torch.zeros(16, 1, 1, 8, dtype=torch.bfloat16),
+                num_reqs,
+                4,
+                num_actual_reqs,
+                4,
+                ring_metadata_output=torch.zeros(5, num_reqs, dtype=torch.int32),
+                complete_mask_output=torch.zeros(4, dtype=torch.bool),
+                source_positions_output=torch.zeros(4, dtype=torch.int64),
+                cos_output=torch.zeros(4, 1, 1, 8, dtype=torch.bfloat16),
+                sin_output=torch.zeros(4, 1, 1, 8, dtype=torch.bfloat16),
+            )
+
+    def test_non_a5_npu_dispatches_build_c2_ring_metadata(self, monkeypatch):
+        calls = []
+
+        def fake_build_c2(*args, **kwargs):
+            calls.append((args[6], args[7], args[8], args[9]))
+
+        class _FakeNpuRingBuffer:
+            shape = (40,)
+
+            def __getitem__(self, item):
+                return self
+
+            def view(self, *shape):
+                return SimpleNamespace(device=SimpleNamespace(type="npu"), shape=shape)
+
+        monkeypatch.setattr(dsa_v41, "build_c2_ring_metadata", fake_build_c2)
+        builder = self._make_builder(uses_a5=False)
+        builder._c2_ring_metadata = _FakeNpuRingBuffer()
+        common = SimpleNamespace(
+            query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+            block_table_tensor=torch.ones((2, 4), dtype=torch.int32),
+        )
+        req = SimpleNamespace(
+            cache_kind="compressor_state",
+            num_reqs=2,
+            num_actual_reqs=2,
+            num_input_tokens=8,
+            num_actual_tokens=8,
+            seq_lens=torch.tensor([8, 8], dtype=torch.int32),
+            positions=torch.arange(8, dtype=torch.int64),
+        )
+        builder._build_compressor_cache(common, req)
+        assert calls == [(2, 8, 2, 8)]
+
+    @pytest.mark.parametrize("case", ["cpu", "zero_reqs", "zero_tokens", "empty_bt_cols"])
+    def test_non_a5_invalid_shapes_fall_back_to_eager(self, monkeypatch, case):
+        class _EnteredEagerPath(Exception):
+            pass
+
+        class _GuardProbeRingBuffer:
+            shape = (40,)
+
+            def __getitem__(self, item):
+                return self
+
+            def view(self, *shape):
+                class _View:
+                    device = SimpleNamespace(type="npu")
+
+                    def __getitem__(self, idx):
+                        raise _EnteredEagerPath()
+
+                return _View()
+
+        triton_called = Mock(side_effect=AssertionError("build_c2_ring_metadata should not be called"))
+        monkeypatch.setattr(dsa_v41, "build_c2_ring_metadata", triton_called)
+        builder = self._make_builder(uses_a5=False)
+        if case != "cpu":
+            builder._c2_ring_metadata = _GuardProbeRingBuffer()
+        num_reqs = 0 if case == "zero_reqs" else 2
+        num_tokens = 0 if case == "zero_tokens" else 8
+        bt_cols = 0 if case == "empty_bt_cols" else 4
+        common = SimpleNamespace(
+            query_start_loc=torch.tensor([0, 4, 8][: num_reqs + 1], dtype=torch.int32),
+            block_table_tensor=torch.ones((num_reqs, bt_cols), dtype=torch.int32),
+        )
+        req = SimpleNamespace(
+            cache_kind="compressor_state",
+            num_reqs=num_reqs,
+            num_actual_reqs=num_reqs,
+            num_input_tokens=num_tokens,
+            num_actual_tokens=num_tokens,
+            seq_lens=torch.full((num_reqs,), 8, dtype=torch.int32),
+            positions=torch.arange(num_tokens, dtype=torch.int64),
+        )
+        if case == "cpu":
+            builder._build_compressor_cache(common, req)
+        elif case == "empty_bt_cols":
+            with pytest.raises(IndexError):
+                builder._build_compressor_cache(common, req)
+        else:
+            with pytest.raises(_EnteredEagerPath):
+                builder._build_compressor_cache(common, req)
+        triton_called.assert_not_called()

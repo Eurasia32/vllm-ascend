@@ -1661,7 +1661,14 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 source_cos = source_sin = None
 
             def build_c2_metadata() -> None:
-                if self._uses_a5_packed_cache and full_source_cos is not None and full_source_sin is not None:
+                if (
+                    ring_meta.device.type == "npu"
+                    and full_source_cos is not None
+                    and full_source_sin is not None
+                    and req.num_reqs > 0
+                    and req.num_input_tokens > 0
+                    and common.block_table_tensor.shape[1] > 0
+                ):
                     build_c2_ring_metadata(
                         common.query_start_loc,
                         req.seq_lens,
