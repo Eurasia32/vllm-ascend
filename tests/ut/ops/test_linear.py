@@ -226,6 +226,77 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                     self.assertEqual(layer.weight.data_ptr(), checkpoint.data_ptr())
                 torch.testing.assert_close(layer.weight, expected)
 
+    def test_single_group_nz_conversion_allocates_fresh_2d_layout(self):
+        """Single-group BF16 wo_a packs as fresh 2D contiguous [K, N] under weight_nz_mode=2."""
+        from vllm_ascend.device.hardware_profile import WeightLayoutPolicy
+
+        original = torch.arange(16 * 64, dtype=torch.float32).reshape(16, 64).to(torch.bfloat16)
+        expected_2d = original.transpose(1, 0).contiguous()
+        expected_3d = expected_2d.unsqueeze(0)
+        profile = SimpleNamespace(
+            supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
+        )
+
+        for mode in (2, 1):
+            with self.subTest(mode=mode):
+                layer = SimpleNamespace(
+                    prefix="model.layers.0.self_attn.wo_a",
+                    weight=torch.nn.Parameter(original.clone(), requires_grad=False),
+                    n_local_groups=1,
+                    o_lora_rank=16,
+                )
+                checkpoint = layer.weight.detach()
+
+                def convert(final_weight, fmt, checkpoint=checkpoint):
+                    self.assertNotEqual(final_weight.data_ptr(), checkpoint.data_ptr())
+                    self.assertEqual(tuple(final_weight.shape), (64, 16))
+                    self.assertTrue(final_weight.is_contiguous())
+                    torch.testing.assert_close(final_weight, expected_2d)
+                    return final_weight.clone()
+
+                with (
+                    patch.object(linear, "get_current_hardware_profile", return_value=profile),
+                    patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
+                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=mode)),
+                    patch("torch_npu.npu_format_cast", side_effect=convert) as cast,
+                ):
+                    AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
+
+                if mode == 2:
+                    cast.assert_called_once()
+                    self.assertEqual(tuple(layer.weight.shape), (64, 16))
+                    torch.testing.assert_close(layer.weight, expected_2d)
+                else:
+                    cast.assert_not_called()
+                    self.assertEqual(layer.weight.data_ptr(), checkpoint.data_ptr())
+                    self.assertEqual(tuple(layer.weight.shape), (1, 64, 16))
+                    torch.testing.assert_close(layer.weight, expected_3d)
+
+    def test_grouped_wo_a_projection_dispatches_2d_nz_to_matmul(self):
+        """2D BF16 single-group weights use torch.matmul regardless of batch size or NZ format."""
+        from vllm_ascend.models.deepseek_v4 import grouped_wo_a
+
+        x = torch.randn(256, 1, 32, dtype=torch.float32)
+        w2d = torch.randn(32, 16, dtype=torch.float32)
+        w3d = w2d.unsqueeze(0)
+        expected = torch.matmul(x.squeeze(1), w2d).unsqueeze(1)
+
+        with (
+            patch.object(grouped_wo_a, "is_internal_npu_format", return_value=True),
+            patch("torch_npu.npu_transpose_batchmatmul", side_effect=AssertionError("unexpected 3D BMM")),
+        ):
+            out = grouped_wo_a.grouped_wo_a_projection(x, w2d, None, n_local_groups=1, support_fp8_attention=False)
+        torch.testing.assert_close(out, expected)
+
+        # 3D NZ weights still use npu_transpose_batchmatmul.
+        with (
+            patch.object(grouped_wo_a, "is_internal_npu_format", return_value=True),
+            patch("torch_npu.npu_transpose_batchmatmul", return_value=expected) as bmm,
+        ):
+            out_3d = grouped_wo_a.grouped_wo_a_projection(x, w3d, None, n_local_groups=1, support_fp8_attention=False)
+        bmm.assert_called_once()
+        torch.testing.assert_close(out_3d, expected)
+
 
 class TestAscendRowParallelLinear(BaseLinearTest):
     @torch.inference_mode()

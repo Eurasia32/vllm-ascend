@@ -134,13 +134,20 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         # a subsequent contiguous() would otherwise materialize ND again.
         # This also covers dummy loading, where weight_loader never runs.
         if _should_reshape_wo_a_to_3d(layer.prefix, layer.weight.data.dtype) and layer.weight.data.ndim == 2:
-            weight = layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
-            if not skip_weight_nz_conversion and _should_trans_nz(weight):
-                # NZ packing uses the storage's base shape. A 3D view of the 2D checkpoint loses the group axis.
-                layer.weight.data = weight
+            if layer.n_local_groups == 1 and not skip_weight_nz_conversion and _should_trans_nz(layer.weight.data):
+                # Allocate a fresh 2D contiguous [K, N] storage so FRACTAL_NZ gets 4D
+                # storageShapeDim for torch.matmul instead of 5D TransposeBatchMatMulWeightNz.
+                layer.weight.data = layer.weight.data.view(layer.o_lora_rank, -1).transpose(1, 0).contiguous()
             else:
-                # ND direct reload must preserve the address captured by ACLGraph.
-                replace_parameter(layer, "weight", weight)
+                weight = (
+                    layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
+                )
+                if not skip_weight_nz_conversion and _should_trans_nz(weight):
+                    # NZ packing uses the storage's base shape. A 3D view of the 2D checkpoint loses the group axis.
+                    layer.weight.data = weight
+                else:
+                    # ND direct reload must preserve the address captured by ACLGraph.
+                    replace_parameter(layer, "weight", weight)
 
         keep_nd_weight = _should_keep_nd_for_compatibility_weight(layer.weight.data)
         # must use fp32 to avoid accuracy degradation in dsv4.
